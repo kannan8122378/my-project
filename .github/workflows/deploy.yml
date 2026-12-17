@@ -1,0 +1,91 @@
+name: CI-CD
+
+on:
+  push:
+    branches:
+      - main
+
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+jobs:
+
+  # CI Stage
+  test:
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: hapi
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: hapi/package-lock.json
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Run Tests
+        run: npm test
+
+  # CD Stage
+  deploy:
+    needs: test
+
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure SSH
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
+
+      - name: Copy Application to EC2
+        run: |
+          rsync -az --delete \
+          --exclude='.git' \
+          --exclude='node_modules' \
+          ./hapi/ \
+          ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}:/var/www/hapi-app/
+
+      - name: Deploy Application
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+
+        run: |
+          ssh "$EC2_USER@$EC2_HOST" 'bash -s' <<'EOF'
+            set -e
+            cd /var/www/hapi-app
+            npm ci --omit=dev
+
+            if pm2 describe hapi-app >/dev/null 2>&1; then
+              pm2 restart hapi-app
+            else
+              pm2 start npm --name hapi-app -- start
+            fi
+
+            pm2 save
+          EOF
